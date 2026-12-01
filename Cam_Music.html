@@ -1,0 +1,661 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Air-Strummed Glowing Harp Strings (MediaPipe + Web Audio)</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: #07090d;
+      color: #f0f4f8;
+      font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      height: 100vh;
+      overflow: hidden;
+    }
+    #stage {
+      position: relative;
+      width: 100vw;
+      height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #050608;
+    }
+    canvas {
+      max-width: 100%;
+      max-height: 100%;
+      box-shadow: 0 24px 70px rgba(0, 0, 0, 0.9);
+    }
+    video { display: none; }
+    #hud {
+      position: absolute;
+      top: 16px;
+      left: 16px;
+      background: rgba(12, 16, 24, 0.8);
+      backdrop-filter: blur(10px);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 12px;
+      padding: 12px 16px;
+      font-size: 13px;
+      z-index: 10;
+      max-width: 340px;
+    }
+    #hud h1 {
+      font-size: 14px;
+      font-weight: 600;
+      color: #6ee7b7;
+      margin-bottom: 4px;
+    }
+    #status {
+      color: #cbd5e1;
+      font-size: 12px;
+      line-height: 1.45;
+    }
+    .controls {
+      margin-top: 10px;
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    button {
+      background: rgba(255, 255, 255, 0.1);
+      color: #fff;
+      border: 1px solid rgba(255, 255, 255, 0.22);
+      border-radius: 6px;
+      padding: 5px 10px;
+      font-size: 12px;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+    button:hover {
+      background: rgba(110, 231, 183, 0.25);
+      border-color: #6ee7b7;
+    }
+    #start-overlay {
+      position: absolute;
+      inset: 0;
+      background: rgba(6, 8, 12, 0.92);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      z-index: 25;
+      gap: 16px;
+      text-align: center;
+      padding: 24px;
+    }
+    #start-btn {
+      background: #10b981;
+      color: #04130d;
+      font-weight: 700;
+      font-size: 15px;
+      border: none;
+      padding: 12px 26px;
+      border-radius: 999px;
+      cursor: pointer;
+      box-shadow: 0 0 24px rgba(16, 185, 129, 0.45);
+    }
+    #start-btn:hover { background: #34d399; }
+    .legend {
+      margin-top: 8px;
+      font-size: 11px;
+      color: #94a3b8;
+      line-height: 1.5;
+    }
+  </style>
+</head>
+<body>
+
+<div id="stage">
+  <div id="start-overlay">
+    <h2 style="font-size:22px;color:#fff;">Air-Strummed Glowing Harp Strings</h2>
+    <p style="font-size:13px;color:#94a3b8;max-width:440px;line-height:1.5;">
+      Pinch thumb + index finger on both hands to anchor a glowing string with fret ticks, then strum across it with your fingers to play synthesized Japanese flute/harp melodies with glowing sparks.
+    </p>
+    <button id="start-btn">Enable Camera & Sound</button>
+    <div id="loading-msg" style="font-size:12px;color:#6ee7b7;"></div>
+  </div>
+
+  <div id="hud">
+    <h1>Air-String Synthesizer</h1>
+    <div id="status">Pinch thumb + index on BOTH hands to place a string</div>
+    <div class="controls">
+      <button id="clearBtn">Clear Strings (C)</button>
+      <button id="skeletonBtn">Skeleton: ON</button>
+      <button id="voiceBtn">Tone: Japanese Flute</button>
+    </div>
+    <div class="legend">
+      • <b>Pinch both hands</b> & release to lock a string<br/>
+      • <b>Strum</b> any string with your index/middle fingers<br/>
+      • <b>Touch a string's endpoint</b> & pinch to delete it
+    </div>
+  </div>
+
+  <video id="webcam" autoplay playsinline></video>
+  <canvas id="canvas"></canvas>
+</div>
+
+<script type="module">
+  import {
+    FilesetResolver,
+    HandLandmarker
+  } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+  const video = document.getElementById("webcam");
+  const canvas = document.getElementById("canvas");
+  const ctx = canvas.getContext("2d");
+  const startOverlay = document.getElementById("start-overlay");
+  const startBtn = document.getElementById("start-btn");
+  const loadingMsg = document.getElementById("loading-msg");
+  const statusEl = document.getElementById("status");
+  const clearBtn = document.getElementById("clearBtn");
+  const skeletonBtn = document.getElementById("skeletonBtn");
+  const voiceBtn = document.getElementById("voiceBtn");
+
+  let handLandmarker = null;
+  let audioCtx = null;
+  let masterGain = null;
+  let showSkeleton = true;
+  let toneMode = 0; // 0 = Shakuhachi/Flute, 1 = Koto/Harp
+  const toneNames = ["Japanese Flute", "Koto / Harp"];
+
+  // Japanese Hirajoshi / Yo pentatonic frequencies (Hz) across 2 octaves
+  const scaleNotes = [
+    293.66, // D4
+    329.63, // E4
+    349.23, // F4
+    440.00, // A4
+    466.16, // Bb4
+    587.33, // D5
+    659.25, // E5
+    698.46, // F5
+    880.00, // A5
+    932.33, // Bb5
+    1174.66 // D6
+  ];
+
+  // Glowing neon colors matching the video
+  const stringColors = [
+    { core: "#ffffff", glow: "#34d399" }, // Mint green
+    { core: "#ffffff", glow: "#38bdf8" }, // Cyan blue
+    { core: "#ffffff", glow: "#f472b6" }, // Neon pink
+    { core: "#ffffff", glow: "#facc15" }  // Warm yellow
+  ];
+
+  // Saved strings: { x1, y1, x2, y2, color, amp, phase, pluckT, activeFret, lastStrumTime }
+  let strings = [];
+  let sparks = [];
+  let isDrawingPreview = false;
+  let previewStart = null;
+  let previewEnd = null;
+  let colorCounter = 0;
+
+  // Previous fingertip positions for crossing detection
+  let prevFingers = new Map();
+
+  // MediaPipe Hand connections
+  const HAND_CONNECTIONS = [
+    [0,1],[1,2],[2,3],[3,4],
+    [0,5],[5,6],[6,7],[7,8],
+    [5,9],[9,10],[10,11],[11,12],
+    [9,13],[13,14],[14,15],[15,16],
+    [13,17],[17,18],[18,19],[19,20],
+    [0,17]
+  ];
+
+  function initAudio() {
+    if (!audioCtx) {
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      masterGain = audioCtx.createGain();
+      masterGain.gain.value = 0.55;
+
+      // Subtle delay/reverb tail for Japanese wooden flute ambience
+      const delay = audioCtx.createDelay();
+      delay.delayTime.value = 0.22;
+      const feedback = audioCtx.createGain();
+      feedback.gain.value = 0.28;
+      const wet = audioCtx.createGain();
+      wet.gain.value = 0.3;
+
+      delay.connect(feedback);
+      feedback.connect(delay);
+      delay.connect(wet);
+      wet.connect(audioCtx.destination);
+
+      masterGain.connect(audioCtx.destination);
+      masterGain.connect(delay);
+    }
+    if (audioCtx.state === "suspended") {
+      audioCtx.resume();
+    }
+  }
+
+  function playNote(freq, velocity = 0.8) {
+    if (!audioCtx) return;
+    const now = audioCtx.currentTime;
+
+    if (toneMode === 0) {
+      // Breathy Japanese wooden flute (Shakuhachi vibe)
+      const osc1 = audioCtx.createOscillator();
+      const osc2 = audioCtx.createOscillator();
+      const env = audioCtx.createGain();
+      const filter = audioCtx.createBiquadFilter();
+
+      osc1.type = "triangle";
+      osc2.type = "sine";
+      osc1.frequency.setValueAtTime(freq * 0.985, now);
+      osc1.frequency.exponentialRampToValueAtTime(freq, now + 0.06);
+      osc2.frequency.setValueAtTime(freq * 2, now); // airy octave overtone
+
+      const overtoneGain = audioCtx.createGain();
+      overtoneGain.gain.value = 0.14;
+
+      filter.type = "lowpass";
+      filter.frequency.setValueAtTime(1600, now);
+
+      env.gain.setValueAtTime(0.001, now);
+      env.gain.linearRampToValueAtTime(0.32 * velocity, now + 0.07);
+      env.gain.exponentialRampToValueAtTime(0.0008, now + 1.15);
+
+      osc1.connect(filter);
+      osc2.connect(overtoneGain);
+      overtoneGain.connect(filter);
+      filter.connect(env);
+      env.connect(masterGain);
+
+      osc1.start(now);
+      osc2.start(now);
+      osc1.stop(now + 1.2);
+      osc2.stop(now + 1.2);
+    } else {
+      // Plucked Koto / Harp string
+      const osc = audioCtx.createOscillator();
+      const env = audioCtx.createGain();
+      const filter = audioCtx.createBiquadFilter();
+
+      osc.type = "sawtooth";
+      osc.frequency.setValueAtTime(freq, now);
+
+      filter.type = "lowpass";
+      filter.frequency.setValueAtTime(freq * 5, now);
+      filter.frequency.exponentialRampToValueAtTime(freq * 1.1, now + 0.85);
+
+      env.gain.setValueAtTime(0.001, now);
+      env.gain.linearRampToValueAtTime(0.35 * velocity, now + 0.015);
+      env.gain.exponentialRampToValueAtTime(0.0008, now + 1.3);
+
+      osc.connect(filter);
+      filter.connect(env);
+      env.connect(masterGain);
+
+      osc.start(now);
+      osc.stop(now + 1.35);
+    }
+  }
+
+  function spawnSparks(x, y, glowColor, count = 22) {
+    for (let i = 0; i < count; i++) {
+      const angle = Math.random() * Math.PI * 2;
+      const speed = 1.2 + Math.random() * 4.5;
+      sparks.push({
+        x,
+        y,
+        vx: Math.cos(angle) * speed,
+        vy: Math.sin(angle) * speed - 0.8,
+        life: 1.0,
+        decay: 0.02 + Math.random() * 0.025,
+        color: glowColor,
+        size: 1.5 + Math.random() * 2.2
+      });
+    }
+  }
+
+  // Line segment intersection helper
+  function segmentsIntersect(ax, ay, bx, by, cx, cy, dx, dy) {
+    const ccw = (p1x, p1y, p2x, p2y, p3x, p3y) =>
+      (p3y - p1y) * (p2x - p1x) > (p2y - p1y) * (p3x - p1x);
+    if (
+      ccw(ax, ay, cx, cy, dx, dy) !== ccw(bx, by, cx, cy, dx, dy) &&
+      ccw(ax, ay, bx, by, cx, cy) !== ccw(ax, ay, bx, by, dx, dy)
+    ) {
+      // Compute intersection fraction t along CD (the string)
+      const denom = (bx - ax) * (dy - cy) - (by - ay) * (dx - cx);
+      if (Math.abs(denom) < 1e-6) return null;
+      const t = ((cx - ax) * (by - ay) - (cy - ay) * (bx - ax)) / -denom;
+      return Math.max(0, Math.min(1, t));
+    }
+    return null;
+  }
+
+  clearBtn.addEventListener("click", () => (strings = []));
+  window.addEventListener("keydown", (e) => {
+    if (e.key.toLowerCase() === "c") strings = [];
+  });
+  skeletonBtn.addEventListener("click", () => {
+    showSkeleton = !showSkeleton;
+    skeletonBtn.textContent = `Skeleton: ${showSkeleton ? "ON" : "OFF"}`;
+  });
+  voiceBtn.addEventListener("click", () => {
+    toneMode = (toneMode + 1) % toneNames.length;
+    voiceBtn.textContent = `Tone: ${toneNames[toneMode]}`;
+  });
+
+  startBtn.addEventListener("click", async () => {
+    startBtn.disabled = true;
+    loadingMsg.textContent = "Initializing audio & loading MediaPipe Hand model...";
+    initAudio();
+
+    try {
+      const vision = await FilesetResolver.forVisionTasks(
+        "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
+      );
+      handLandmarker = await HandLandmarker.createFromOptions(vision, {
+        baseOptions: {
+          modelAssetPath:
+            "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+          delegate: "GPU"
+        },
+        runningMode: "VIDEO",
+        numHands: 2,
+        minHandDetectionConfidence: 0.55,
+        minHandPresenceConfidence: 0.55,
+        minTrackingConfidence: 0.55
+      });
+
+      loadingMsg.textContent = "Starting webcam...";
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: "user" },
+        audio: false
+      });
+      video.srcObject = stream;
+      await new Promise((r) => (video.onloadedmetadata = r));
+      await video.play();
+
+      canvas.width = video.videoWidth || 1280;
+      canvas.height = video.videoHeight || 720;
+
+      startOverlay.style.display = "none";
+      requestAnimationFrame(loop);
+    } catch (err) {
+      loadingMsg.textContent = "Error: " + err.message;
+      startBtn.disabled = false;
+    }
+  });
+
+  let lastVideoTime = -1;
+
+  function drawGlowingString(s, nowSec) {
+    const dx = s.x2 - s.x1;
+    const dy = s.y2 - s.y1;
+    const len = Math.hypot(dx, dy);
+    if (len < 10) return;
+
+    const nx = -dy / len;
+    const ny = dx / len;
+
+    // Damped vibration wave along the string
+    const dt = nowSec - s.lastStrumTime;
+    const decay = Math.exp(-dt * 3.8);
+    const waveAmp = s.amp * decay;
+
+    ctx.save();
+    ctx.shadowBlur = 18;
+    ctx.shadowColor = s.color.glow;
+    ctx.strokeStyle = s.color.glow;
+    ctx.lineWidth = 4.5;
+
+    ctx.beginPath();
+    const segments = 48;
+    for (let i = 0; i <= segments; i++) {
+      const u = i / segments;
+      const envelope = Math.sin(u * Math.PI);
+      const disp =
+        waveAmp *
+        envelope *
+        Math.sin(u * Math.PI * 3 + nowSec * 42);
+      const px = s.x1 + dx * u + nx * disp;
+      const py = s.y1 + dy * u + ny * disp;
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.stroke();
+
+    // Bright white inner filament
+    ctx.strokeStyle = s.color.core;
+    ctx.lineWidth = 1.6;
+    ctx.stroke();
+
+    // Draw fret tick marks along the string (matching the ruler-like ticks in the video)
+    const ticks = Math.max(6, Math.floor(len / 28));
+    ctx.shadowBlur = 8;
+    ctx.lineWidth = 1.4;
+    for (let t = 1; t < ticks; t++) {
+      const u = t / ticks;
+      const bx = s.x1 + dx * u;
+      const by = s.y1 + dy * u;
+      const tickSize = t % 2 === 0 ? 7 : 4;
+      ctx.beginPath();
+      ctx.moveTo(bx - nx * tickSize, by - ny * tickSize);
+      ctx.lineTo(bx + nx * tickSize, by + ny * tickSize);
+      ctx.stroke();
+    }
+
+    // Endpoint anchors
+    [
+      [s.x1, s.y1],
+      [s.x2, s.y2]
+    ].forEach(([ex, ey]) => {
+      ctx.fillStyle = "#ffffff";
+      ctx.beginPath();
+      ctx.arc(ex, ey, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+    });
+
+    ctx.restore();
+  }
+
+  function loop(nowMs) {
+    const w = canvas.width;
+    const h = canvas.height;
+    const nowSec = nowMs * 0.001;
+
+    // 1. Draw mirrored webcam feed
+    ctx.save();
+    ctx.scale(-1, 1);
+    ctx.drawImage(video, -w, 0, w, h);
+    ctx.restore();
+
+    if (video.currentTime !== lastVideoTime) {
+      lastVideoTime = video.currentTime;
+      const results = handLandmarker.detectForVideo(canvas, nowMs);
+      const hands = results.landmarks || [];
+
+      const activePinches = [];
+      const currentFingers = new Map();
+
+      hands.forEach((lm, hIdx) => {
+        // Mirror X coordinate so it matches the mirrored canvas
+        const pts = lm.map((p) => ({ x: (1 - p.x) * w, y: p.y * h }));
+
+        // Check pinch distance between Thumb Tip (4) and Index Tip (8)
+        const thumb = pts[4];
+        const index = pts[8];
+        const pinchDist = Math.hypot(thumb.x - index.x, thumb.y - index.y);
+        const isPinching = pinchDist < 42;
+
+        if (isPinching) {
+          activePinches.push({
+            x: (thumb.x + index.x) * 0.5,
+            y: (thumb.y + index.y) * 0.5
+          });
+        }
+
+        // Track fingertips (index=8, middle=12, ring=16) for strumming strings
+        [8, 12, 16].forEach((tipIdx) => {
+          const key = `${hIdx}_${tipIdx}`;
+          const curr = pts[tipIdx];
+          currentFingers.set(key, curr);
+
+          if (!isPinching && prevFingers.has(key)) {
+            const prev = prevFingers.get(key);
+            const speed = Math.hypot(curr.x - prev.x, curr.y - prev.y);
+            if (speed > 3) {
+              strings.forEach((s) => {
+                if (nowSec - s.lastStrumTime < 0.09) return;
+                const hitT = segmentsIntersect(
+                  prev.x,
+                  prev.y,
+                  curr.x,
+                  curr.y,
+                  s.x1,
+                  s.y1,
+                  s.x2,
+                  s.y2
+                );
+                if (hitT !== null) {
+                  s.lastStrumTime = nowSec;
+                  s.amp = Math.min(28, 10 + speed * 0.6);
+                  const ix = s.x1 + (s.x2 - s.x1) * hitT;
+                  const iy = s.y1 + (s.y2 - s.y1) * hitT;
+                  spawnSparks(ix, iy, s.color.glow, 24);
+
+                  // Map position along string (0..1) to Japanese scale note
+                  const noteIdx = Math.min(
+                    scaleNotes.length - 1,
+                    Math.floor(hitT * scaleNotes.length)
+                  );
+                  playNote(scaleNotes[noteIdx], Math.min(1, 0.4 + speed / 25));
+                }
+              });
+            }
+          }
+        });
+
+        // Draw green/red hand skeleton overlay just like the video
+        if (showSkeleton) {
+          ctx.save();
+          ctx.strokeStyle = "#22c55e";
+          ctx.lineWidth = 2.2;
+          HAND_CONNECTIONS.forEach(([a, b]) => {
+            ctx.beginPath();
+            ctx.moveTo(pts[a].x, pts[a].y);
+            ctx.lineTo(pts[b].x, pts[b].y);
+            ctx.stroke();
+          });
+
+          pts.forEach((p, idx) => {
+            ctx.fillStyle = "#ef4444";
+            ctx.beginPath();
+            ctx.arc(p.x, p.y, 4, 0, Math.PI * 2);
+            ctx.fill();
+
+            // Highlight thumb & index tips with white/yellow rings
+            if (idx === 4 || idx === 8) {
+              ctx.strokeStyle = isPinching ? "#facc15" : "#ffffff";
+              ctx.lineWidth = 2;
+              ctx.beginPath();
+              ctx.arc(p.x, p.y, 7.5, 0, Math.PI * 2);
+              ctx.stroke();
+            }
+          });
+          ctx.restore();
+        }
+      });
+
+      prevFingers = currentFingers;
+
+      // Two-hand pinch creates a new string; releasing locks it in space
+      if (activePinches.length >= 2) {
+        isDrawingPreview = true;
+        previewStart = activePinches[0];
+        previewEnd = activePinches[1];
+        statusEl.textContent = "Release pinch to anchor string in air...";
+      } else if (isDrawingPreview && previewStart && previewEnd) {
+        const len = Math.hypot(
+          previewEnd.x - previewStart.x,
+          previewEnd.y - previewStart.y
+        );
+        if (len > 45) {
+          const color = stringColors[colorCounter % stringColors.length];
+          colorCounter++;
+          strings.push({
+            x1: previewStart.x,
+            y1: previewStart.y,
+            x2: previewEnd.x,
+            y2: previewEnd.y,
+            color,
+            amp: 14,
+            lastStrumTime: nowSec
+          });
+          spawnSparks(
+            (previewStart.x + previewEnd.x) * 0.5,
+            (previewStart.y + previewEnd.y) * 0.5,
+            color.glow,
+            18
+          );
+          playNote(scaleNotes[0], 0.5);
+        }
+        isDrawingPreview = false;
+        previewStart = null;
+        previewEnd = null;
+        statusEl.textContent = `${strings.length} string(s) active — Strum across them!`;
+      } else if (activePinches.length === 1) {
+        // Single pinch near a string's endpoint removes that string
+        const p = activePinches[0];
+        strings = strings.filter(
+          (s) =>
+            Math.hypot(p.x - s.x1, p.y - s.y1) > 32 &&
+            Math.hypot(p.x - s.x2, p.y - s.y2) > 32
+        );
+      }
+    }
+
+    // 2. Render dashed preview line while pinching both hands
+    if (isDrawingPreview && previewStart && previewEnd) {
+      ctx.save();
+      ctx.strokeStyle = "#ffffff";
+      ctx.setLineDash([8, 6]);
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.moveTo(previewStart.x, previewStart.y);
+      ctx.lineTo(previewEnd.x, previewEnd.y);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 3. Render all anchored glowing strings
+    strings.forEach((s) => drawGlowingString(s, nowSec));
+
+    // 4. Update & render glowing particle sparks
+    for (let i = sparks.length - 1; i >= 0; i--) {
+      const sp = sparks[i];
+      sp.x += sp.vx;
+      sp.y += sp.vy;
+      sp.vy += 0.08; // light gravity
+      sp.life -= sp.decay;
+
+      if (sp.life <= 0) {
+        sparks.splice(i, 1);
+        continue;
+      }
+
+      ctx.save();
+      ctx.globalAlpha = sp.life;
+      ctx.shadowBlur = 10;
+      ctx.shadowColor = sp.color;
+      ctx.fillStyle = "#ffffff";
+      ctx.beginPath();
+      ctx.arc(sp.x, sp.y, sp.size, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    requestAnimationFrame(loop);
+  }
+</script>
+</body>
+</html>

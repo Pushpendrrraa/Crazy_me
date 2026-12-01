@@ -1,0 +1,445 @@
+
+
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Hand-Framed Pop-Art Echo Box</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+    body {
+      background: #0a0a0c;
+      color: #f0f2f5;
+      font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      overflow: hidden;
+    }
+    #stage-container {
+      position: relative;
+      width: 100vw;
+      height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #050505;
+    }
+    canvas {
+      max-width: 100%;
+      max-height: 100%;
+      box-shadow: 0 20px 60px rgba(0, 0, 0, 0.85);
+    }
+    video {
+      display: none;
+    }
+    #hud {
+      position: absolute;
+      top: 16px;
+      left: 16px;
+      background: rgba(15, 18, 24, 0.78);
+      backdrop-filter: blur(10px);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 12px;
+      padding: 12px 16px;
+      font-size: 13px;
+      line-height: 1.5;
+      z-index: 10;
+      pointer-events: auto;
+    }
+    #hud h1 {
+      font-size: 14px;
+      font-weight: 600;
+      color: #39ff7a;
+      margin-bottom: 4px;
+      letter-spacing: 0.3px;
+    }
+    #status {
+      color: #a0aab8;
+      font-size: 12px;
+    }
+    .controls {
+      margin-top: 10px;
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    button {
+      background: rgba(255, 255, 255, 0.1);
+      color: #fff;
+      border: 1px solid rgba(255, 255, 255, 0.2);
+      border-radius: 6px;
+      padding: 5px 10px;
+      font-size: 12px;
+      cursor: pointer;
+      transition: background 0.15s;
+    }
+    button:hover {
+      background: rgba(57, 255, 122, 0.25);
+      border-color: #39ff7a;
+    }
+    #loading-overlay {
+      position: absolute;
+      inset: 0;
+      background: rgba(8, 10, 14, 0.92);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      z-index: 20;
+      gap: 14px;
+      text-align: center;
+      padding: 20px;
+    }
+    .spinner {
+      width: 40px;
+      height: 40px;
+      border: 3px solid rgba(57, 255, 122, 0.2);
+      border-top-color: #39ff7a;
+      border-radius: 50%;
+      animation: spin 0.9s linear infinite;
+    }
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+  </style>
+</head>
+<body>
+
+<div id="stage-container">
+  <div id="loading-overlay">
+    <div class="spinner"></div>
+    <div id="loading-text">Loading MediaPipe AI Models & Starting Webcam...</div>
+    <div style="font-size:12px;color:#8892a0;max-width:380px;">
+      Allow camera access when prompted. Requires an internet connection on first load to fetch MediaPipe WASM models.
+    </div>
+  </div>
+
+  <div id="hud">
+    <h1>/project1/echo_box</h1>
+    <div id="status">Raise both hands to frame the green box</div>
+    <div class="controls">
+      <button id="clearBtn">Clear Trail (Space)</button>
+      <button id="modeBtn">Outline: ON</button>
+    </div>
+  </div>
+
+  <video id="webcam" autoplay playsinline></video>
+  <canvas id="outputCanvas"></canvas>
+</div>
+
+<script type="module">
+  import {
+    FilesetResolver,
+    HandLandmarker,
+    ImageSegmenter
+  } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+  const video = document.getElementById("webcam");
+  const canvas = document.getElementById("outputCanvas");
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  const loadingOverlay = document.getElementById("loading-overlay");
+  const loadingText = document.getElementById("loading-text");
+  const statusEl = document.getElementById("status");
+  const clearBtn = document.getElementById("clearBtn");
+  const modeBtn = document.getElementById("modeBtn");
+
+  // Offscreen canvases for trail feedback & person masking
+  const trailCanvas = document.createElement("canvas");
+  const trailCtx = trailCanvas.getContext("2d", { willReadFrequently: true });
+
+  const personCanvas = document.createElement("canvas");
+  const personCtx = personCanvas.getContext("2d", { willReadFrequently: true });
+
+  const mirrorCanvas = document.createElement("canvas");
+  const mirrorCtx = mirrorCanvas.getContext("2d", { willReadFrequently: true });
+
+  let handLandmarker = null;
+  let imageSegmenter = null;
+  let lastVideoTime = -1;
+  let showOutline = true;
+
+  // Smoothed bounding box state (normalized 0..1)
+  let box = {
+    active: false,
+    left: 0.25,
+    right: 0.75,
+    top: 0.2,
+    bottom: 0.85,
+    targetLeft: 0.25,
+    targetRight: 0.75,
+    targetTop: 0.2,
+    targetBottom: 0.85
+  };
+
+  // Vibrant pop-art color palette inspired by the TouchDesigner ramp
+  const palette = [
+    [0, 210, 255],   // Cyan
+    [168, 85, 247],  // Purple
+    [244, 63, 94],   // Crimson / Pink
+    [250, 204, 21],  // Yellow
+    [52, 211, 153],  // Mint Green
+    [59, 130, 246]   // Cobalt Blue
+  ];
+
+  function getCyclingColor(timeSec) {
+    const speed = 1.4;
+    const t = (timeSec * speed) % palette.length;
+    const idx1 = Math.floor(t);
+    const idx2 = (idx1 + 1) % palette.length;
+    const frac = t - idx1;
+    const c1 = palette[idx1];
+    const c2 = palette[idx2];
+    return [
+      Math.round(c1[0] + (c2[0] - c1[0]) * frac),
+      Math.round(c1[1] + (c2[1] - c1[1]) * frac),
+      Math.round(c1[2] + (c2[2] - c1[2]) * frac)
+    ];
+  }
+
+  function clearTrail() {
+    trailCtx.clearRect(0, 0, trailCanvas.width, trailCanvas.height);
+  }
+
+  clearBtn.addEventListener("click", clearTrail);
+  window.addEventListener("keydown", (e) => {
+    if (e.code === "Space") {
+      e.preventDefault();
+      clearTrail();
+    }
+  });
+
+  modeBtn.addEventListener("click", () => {
+    showOutline = !showOutline;
+    modeBtn.textContent = `Outline: ${showOutline ? "ON" : "OFF"}`;
+  });
+
+  async function init() {
+    try {
+      const vision = await FilesetResolver.forVisionTasks(
+        "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
+      );
+
+      loadingText.textContent = "Loading Hand Tracking Model...";
+      handLandmarker = await HandLandmarker.createFromOptions(vision, {
+        baseOptions: {
+          modelAssetPath:
+            "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+          delegate: "GPU"
+        },
+        runningMode: "VIDEO",
+        numHands: 2,
+        minHandDetectionConfidence: 0.5,
+        minHandPresenceConfidence: 0.5,
+        minTrackingConfidence: 0.5
+      });
+
+      loadingText.textContent = "Loading Selfie Segmentation Model...";
+      imageSegmenter = await ImageSegmenter.createFromOptions(vision, {
+        baseOptions: {
+          modelAssetPath:
+            "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite",
+          delegate: "GPU"
+        },
+        runningMode: "VIDEO",
+        outputCategoryMask: false,
+        outputConfidenceMasks: true
+      });
+
+      loadingText.textContent = "Requesting Webcam...";
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: "user" },
+        audio: false
+      });
+      video.srcObject = stream;
+      await new Promise((resolve) => (video.onloadedmetadata = resolve));
+      await video.play();
+
+      const w = video.videoWidth || 1280;
+      const h = video.videoHeight || 720;
+      [canvas, trailCanvas, personCanvas, mirrorCanvas].forEach((c) => {
+        c.width = w;
+        c.height = h;
+      });
+
+      loadingOverlay.style.display = "none";
+      requestAnimationFrame(renderLoop);
+    } catch (err) {
+      loadingText.textContent = "Error: " + err.message;
+      console.error(err);
+    }
+  }
+
+  function renderLoop(nowMs) {
+    const w = canvas.width;
+    const h = canvas.height;
+    const timeSec = nowMs * 0.001;
+
+    if (video.currentTime !== lastVideoTime) {
+      lastVideoTime = video.currentTime;
+
+      // 1. Draw mirrored webcam frame
+      mirrorCtx.save();
+      mirrorCtx.scale(-1, 1);
+      mirrorCtx.drawImage(video, -w, 0, w, h);
+      mirrorCtx.restore();
+
+      // 2. Detect hands on mirrored frame
+      const handResult = handLandmarker.detectForVideo(mirrorCanvas, nowMs);
+
+      if (handResult.landmarks && handResult.landmarks.length >= 2) {
+        // Use index finger MCP / palm center (landmark 9) or index tip (landmark 8)
+        const h1 = handResult.landmarks[0][9];
+        const h2 = handResult.landmarks[1][9];
+
+        const minX = Math.min(h1.x, h2.x);
+        const maxX = Math.max(h1.x, h2.x);
+        const minY = Math.min(h1.y, h2.y);
+        const maxY = Math.max(h1.y, h2.y);
+
+        // Add slight vertical padding so head/torso fit nicely inside the hand frame
+        box.targetLeft = Math.max(0, minX - 0.02);
+        box.targetRight = Math.min(1, maxX + 0.02);
+        box.targetTop = Math.max(0, minY - 0.06);
+        box.targetBottom = Math.min(1, maxY + 0.06);
+        box.active = true;
+
+        const boxWidth = box.targetRight - box.targetLeft;
+        const boxHeight = box.targetBottom - box.targetTop;
+
+        // Closing hands together resets the trail just like in the video
+        if (boxWidth < 0.08 && boxHeight < 0.12) {
+          clearTrail();
+          statusEl.textContent = "Hands closed — Trail reset!";
+        } else {
+          statusEl.textContent = "Framing active — Move inside the box";
+        }
+      } else if (handResult.landmarks && handResult.landmarks.length === 1) {
+        statusEl.textContent = "1 hand detected — Raise second hand to resize box";
+      } else {
+        statusEl.textContent = "Raise both hands to frame the green box";
+      }
+
+      // Smooth interpolation (Lag CHOP equivalent)
+      const smooth = 0.25;
+      box.left += (box.targetLeft - box.left) * smooth;
+      box.right += (box.targetRight - box.right) * smooth;
+      box.top += (box.targetTop - box.top) * smooth;
+      box.bottom += (box.targetBottom - box.bottom) * smooth;
+
+      // 3. Run person segmentation
+      const segResult = imageSegmenter.segmentForVideo(mirrorCanvas, nowMs);
+      if (segResult && segResult.confidenceMasks && segResult.confidenceMasks.length > 0) {
+        const mask = segResult.confidenceMasks[0].getAsFloat32Array();
+        const frameData = mirrorCtx.getImageData(0, 0, w, h);
+        const outData = personCtx.createImageData(w, h);
+
+        const src = frameData.data;
+        const dst = outData.data;
+        const [cr, cg, cb] = getCyclingColor(timeSec);
+
+        // Two-tone pop-art shading + alpha mask
+        for (let i = 0; i < mask.length; i++) {
+          const conf = mask[i];
+          const p = i * 4;
+
+          if (conf > 0.45) {
+            const lum = (0.299 * src[p] + 0.587 * src[p + 1] + 0.114 * src[p + 2]) / 255;
+            // High-contrast cel-shaded look matching the video
+            const shade = lum > 0.42 ? 1.05 : 0.62;
+            dst[p] = Math.min(255, cr * shade);
+            dst[p + 1] = Math.min(255, cg * shade);
+            dst[p + 2] = Math.min(255, cb * shade);
+            dst[p + 3] = 255;
+          } else {
+            dst[p + 3] = 0;
+          }
+        }
+
+        // Optional dark outline around silhouette for crisp layer separation
+        if (showOutline) {
+          for (let y = 2; y < h - 2; y++) {
+            for (let x = 2; x < w - 2; x++) {
+              const idx = y * w + x;
+              if (mask[idx] > 0.45) {
+                const isEdge =
+                  mask[idx - 2] <= 0.45 ||
+                  mask[idx + 2] <= 0.45 ||
+                  mask[idx - w * 2] <= 0.45 ||
+                  mask[idx + w * 2] <= 0.45;
+                if (isEdge) {
+                  const p = idx * 4;
+                  dst[p] = 15;
+                  dst[p + 1] = 18;
+                  dst[p + 2] = 22;
+                  dst[p + 3] = 255;
+                }
+              }
+            }
+          }
+        }
+
+        personCtx.putImageData(outData, 0, 0);
+        segResult.close();
+      }
+
+      // 4. Stamp segmented person onto the persistent feedback trail canvas
+      const bx = box.left * w;
+      const by = box.top * h;
+      const bw = Math.max(1, (box.right - box.left) * w);
+      const bh = Math.max(1, (box.bottom - box.top) * h);
+
+      if (bw > 15 && bh > 15) {
+        trailCtx.save();
+        trailCtx.beginPath();
+        trailCtx.rect(bx, by, bw, bh);
+        trailCtx.clip();
+        trailCtx.drawImage(personCanvas, 0, 0);
+        trailCtx.restore();
+      }
+    }
+
+    // 5. Final Composite onto main visible canvas
+    // Layer 1: Raw mirrored webcam background
+    ctx.drawImage(mirrorCanvas, 0, 0, w, h);
+
+    const bx = box.left * w;
+    const by = box.top * h;
+    const bw = Math.max(0, (box.right - box.left) * w);
+    const bh = Math.max(0, (box.bottom - box.top) * h);
+
+    if (bw > 10 && bh > 10) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(bx, by, bw, bh);
+      ctx.clip();
+
+      // Layer 2: Solid green studio backdrop inside hand box
+      ctx.fillStyle = "#00b840";
+      ctx.fillRect(bx, by, bw, bh);
+
+      // Layer 3: Color-shifting echo trail clipped to the hand box
+      ctx.drawImage(trailCanvas, 0, 0, w, h);
+      ctx.restore();
+
+      // Layer 4: Crisp neon green bounding frame
+      ctx.strokeStyle = "#39ff7a";
+      ctx.lineWidth = 3;
+      ctx.strokeRect(bx, by, bw, bh);
+    }
+
+    requestAnimationFrame(renderLoop);
+  }
+
+  init();
+</script>
+</body>
+</html>
